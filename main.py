@@ -48,8 +48,12 @@ def proj(g, cap, shrink, tau=999):
 
 def features(g, ms):
     d = g["daily_visits"]
-    fav = g.get("favorites", 0) / max(1, g["visits"])
+    fav = max(0.0, g.get("favorites", 0)) / max(1, g["visits"])
+    # Guard: a missing/non-positive session length would crash math.log
+    # below; fall back to the default (no effect on well-formed snapshots).
     sess = g.get("avg_session_min", 10)
+    if not sess or sess <= 0:
+        sess = 10
     lp, lvl, sl, res, dd, pts = proj(g, 2.0, 4)
     n = len(pts)
     _, slw, _ = reg(pts, [p[0] + 1 for p in pts])
@@ -66,13 +70,13 @@ def features(g, ms):
     return [lp, proj(g, 1.6, 4)[0], proj(g, 2.5, 4)[0], proj(g, 2.0, 4, 15)[0],
             proj(g, 2.0, 2)[0], proj(g, 2.0, 8)[0], lvl, sl * 10, slt * 10,
             slw * 10, slr * 10, sl10 * 10, fav * 20, math.sqrt(fav) * 10,
-            math.log(sess), qual, math.log(g["visits"] + 10), math.log(age),
+            math.log(sess), qual, math.log(g["visits"] + 10), math.log(max(1, age)),
             n / 14, res, spike * 3, ms * 40, up, max(jumps) if jumps else 0,
             math.log(dd[-1] + 1) - lvl, 1.0 if age <= 1 else 0,
             1.0 if age <= 2 else 0, 1.0 if age <= 4 else 0,
             math.log(sum(dd[-3:]) / 3 + 1), math.log(sum(dd[-7:]) / 7 + 1),
             sl * 10 * n / 14, lp * qual / 5, sl * 10 * qual,
-            math.log(100000 - g["visits"])]
+            math.log(max(1, 100000 - g["visits"]))]
 
 # Logistic weights (fitted) and tree ensembles (fitted); score is the sum
 # of the three models' log-odds, which ranks like their average.
