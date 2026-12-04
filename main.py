@@ -1,160 +1,134 @@
-import json, math, os, statistics as st
+#!/usr/bin/env python3
+"""Undervisited Radar: rank eligible games (<25k visits) likeliest to pass
+100k visits within 30 days. Offline, deterministic, stdlib only.
 
-# Breakout forecaster: despiked growth projections + quality signals,
-# scored by an ensemble (two gradient-boosted tree sets + logistic model)
-# fitted on the 12 public practice snapshots. Platform drift, measured as
-# the median log-slope of established games, decides the list length:
-# a strongly negative drift is a week where nothing breaks out (empty list),
-# quiet weeks get 3 picks, normal weeks 4, viral weeks 10.
+Reads each /input/<id>.in snapshot and writes /output/<id>.out as
+{"ranked": [...]} with at most 10 ids (empty list for a dead week).
 
-def despike(d, cap):
-    # Guard: a non-positive cap would zero every spike; treat it as no cap.
-    if cap <= 0:
-        return list(d)
-    out = []
-    for x in d:
-        prev = [y for y in out if y > 0]
-        if x > 0 and len(prev) >= 3:
-            x = min(x, cap * st.median(prev[-5:]))
-        out.append(x)
-    return out
+Model: a log-linear trend of daily visits (full 14 days, with recent-week
+momentum) is projected 30 days with decaying growth, starting from a
+spike-robust recent level. Staying power comes from the favorites share
+and session length, which also stretch how long growth persists. A
+one-day spike far above the typical day is penalised, and very new
+launches are discounted for their thin history. The platform regime is
+read from the median drift of established (>=25k) games: a strongly
+falling platform means nothing breaks out (empty list); quiet, normal
+and viral weeks get shorter or longer lists and weaker or stronger
+growth.
+"""
+import json
+import math
+import os
+import statistics
+import sys
 
-def reg(pts, w=None):
+
+def log_slope(days):
+    """Least-squares slope of log daily visits over nonzero days."""
+    pts = [(i, math.log(max(v, 1.0))) for i, v in enumerate(days) if v > 0]
     if len(pts) < 2:
-        return (pts[0][1] if pts else 0.0), 0.0, 0.0
-    ws = w or [1] * len(pts)
-    sw = sum(ws)
-    mx = sum(wi * p[0] for wi, p in zip(ws, pts)) / sw
-    my = sum(wi * p[1] for wi, p in zip(ws, pts)) / sw
-    sl = sum(wi * (p[0] - mx) * (p[1] - my) for wi, p in zip(ws, pts)) / \
-        sum(wi * (p[0] - mx) ** 2 for wi, p in zip(ws, pts))
-    ic = my - sl * mx
-    res = math.sqrt(sum((p[1] - ic - sl * p[0]) ** 2 for p in pts) / len(pts))
-    return ic, sl, res
-
-def proj(g, cap, shrink, tau=999):
-    d = g["daily_visits"]
-    dd = despike(d, cap)
-    pts = [(i, math.log(x + 1)) for i, x in enumerate(dd) if x > 0]
-    ic, sl, res = reg(pts)
-    lvl = ic + sl * min(13, len(d) - 1)
+        return 0.0
     n = len(pts)
-    s = max(-0.05, min(0.22, sl)) * n / (n + shrink)
-    fut = 0.0
-    for t in range(1, 31):
-        cg = s * tau * (1 - math.exp(-t / tau)) if tau < 900 else s * t
-        fut += math.exp(lvl + cg)
-    return math.log(g["visits"] + fut), lvl, sl, res, dd, pts
+    mx = sum(p[0] for p in pts) / n
+    my = sum(p[1] for p in pts) / n
+    den = sum((p[0] - mx) ** 2 for p in pts)
+    if den == 0:
+        return 0.0
+    return sum((p[0] - mx) * (p[1] - my) for p in pts) / den
 
-def features(g, ms):
-    d = g["daily_visits"]
-    fav = max(0.0, g.get("favorites", 0)) / max(1, g["visits"])
-    # Guard: a missing/non-positive session length would crash math.log
-    # below; fall back to the default (no effect on well-formed snapshots).
-    sess = g.get("avg_session_min", 10)
-    if not sess or sess <= 0:
-        sess = 10
-    lp, lvl, sl, res, dd, pts = proj(g, 2.0, 4)
-    n = len(pts)
-    _, slw, _ = reg(pts, [p[0] + 1 for p in pts])
-    _, slr, _ = reg(pts[-7:]) if n >= 3 else (0, sl, 0)
-    _, sl10, _ = reg(pts[-10:]) if n >= 3 else (0, sl, 0)
-    pairs = [(pts[j][1] - pts[i][1]) / (pts[j][0] - pts[i][0])
-             for i in range(n) for j in range(i + 1, n)]
-    slt = st.median(pairs) if pairs else 0
-    up = sum(1 for i in range(1, len(dd)) if dd[i] > dd[i - 1] and dd[i - 1] > 0) / max(1, n - 1)
-    jumps = [math.log((dd[i] + 1) / (dd[i - 1] + 1)) for i in range(1, len(dd)) if dd[i - 1] > 0]
-    qual = fav * 20 + math.log(sess)
-    spike = (sum(d) - sum(dd)) / max(1, sum(d))
-    age = g.get("days_since_release", 30)
-    return [lp, proj(g, 1.6, 4)[0], proj(g, 2.5, 4)[0], proj(g, 2.0, 4, 15)[0],
-            proj(g, 2.0, 2)[0], proj(g, 2.0, 8)[0], lvl, sl * 10, slt * 10,
-            slw * 10, slr * 10, sl10 * 10, fav * 20, math.sqrt(fav) * 10,
-            math.log(sess), qual, math.log(g["visits"] + 10), math.log(max(1, age)),
-            n / 14, res, spike * 3, ms * 40, up, max(jumps) if jumps else 0,
-            math.log(dd[-1] + 1) - lvl, 1.0 if age <= 1 else 0,
-            1.0 if age <= 2 else 0, 1.0 if age <= 4 else 0,
-            math.log(sum(dd[-3:]) / 3 + 1), math.log(sum(dd[-7:]) / 7 + 1),
-            sl * 10 * n / 14, lp * qual / 5, sl * 10 * qual,
-            math.log(max(1, 100000 - g["visits"]))]
 
-# Logistic weights (fitted) and tree ensembles (fitted); score is the sum
-# of the three models' log-odds, which ranks like their average.
-A = [0.19417, 0.06471, 0.19788, 0.12885, 0.17757, 0.19146, 0.10108, -0.0283,
-     0.13491, -0.03773, -0.12769, -0.06452, -0.08856, 0.36237, 0.29959,
-     0.06945, 0.02281, -0.00155, 0.4299, -1.62136, -0.86225, 0.88503,
-     0.1514, 0.87643, 0.22899, 2.89444, -0.54666, 0.65435, 0.0837, 0.06744,
-     0.367, 0.15022, 0.01787, 1.70085]
-C = -38.2304
-F0 = -3.49518
-TREES = []
-TREES += [(4,12.4102,(1,11.1231,-0.6971,2.9344),11.0793),(4,11.5764,(25,0,-0.7531,1.9103),(15,3.0556,0.1326,5.6115)),(5,11.0518,(25,0,-0.7341,1.6049),(12,0.8866,0.6441,3.9746))]
-TREES += [(5,11.0518,(6,6.1894,-0.7893,0.6203),(32,3.226,-0.4176,2.6114)),(3,10.4539,(31,8.0093,-0.8863,0.0865),(21,-0.0088,0.0402,2.1999)),(3,10.4539,(17,1.3863,0.3722,-0.8127),(31,9.1081,0.2668,1.933))]
-TREES += [(5,11.447,(6,6.1894,-0.7223,0.5047),1.6269),(31,8.0093,(2,10.5726,-0.8807,0.1044),(21,0.0061,-0.0411,1.6119)),(6,5.7024,(12,1.5302,-0.9006,-0.0287),(21,-0.8713,-0.884,0.97))]
-TREES += [(31,7.5455,(2,10.5726,-0.8874,-0.0713),(6,6.5613,0.0468,1.4161)),(31,8.0093,(2,10.5726,-0.8438,0.0314),(21,0.1227,-0.01,1.3049)),(28,5.4439,(17,2.7081,-0.1511,-0.8682),(21,-0.125,-0.4146,0.8331))]
-TREES += [(31,7.5455,(6,6.1894,-0.8585,-0.0848),(21,-0.8713,-0.875,0.7028)),(31,9.5848,(6,6.5613,-0.6469,0.4857),(21,-0.4072,-0.4628,1.079)),(28,5.4439,(21,0.1227,-0.8787,-0.1499),(33,11.4995,0.2078,2.2154))]
-TREES += [(21,-0.0088,(6,6.5613,-0.9001,0.0949),(17,4.0943,0.617,-0.8363)),(31,7.5455,(2,10.5726,-0.8162,-0.1056),(21,-0.8713,-0.8446,0.5348)),(5,11.447,(25,0,-0.4103,1.5166),0.6855)]
-TREES += [(31,7.5455,(6,6.1894,-0.7971,-0.1097),(6,6.5613,-0.0859,0.809)),(21,-0.0088,(6,6.5613,-0.8729,0.0304),(17,4.0943,0.5005,-0.8061)),(21,-0.0088,(6,6.5613,-0.8596,0.0277),(30,-0.1349,-0.804,0.4421))]
-TREES += [(31,6.4352,(16,9.9066,-0.7325,0.1201),(22,0,1.7743,0.0769)),(17,4.0943,(30,-0.1349,-0.7687,0.3283),-0.8901),(21,-0.125,(30,0.6069,-0.8094,0.2988),(17,4.0943,0.3531,-0.8059))]
-TREES += [(31,9.5848,(25,0,-0.3931,1.0306),(21,-0.4072,-0.4379,0.644)),(31,6.4352,(19,0.1456,-0.896,-0.2847),(6,6.5613,-0.1797,0.5984)),(21,-0.8713,-0.8869,(17,4.0943,0.2442,-0.8346))]
-TREES += [(30,-0.1349,(22,0,0.0926,-0.8806),(19,0.2125,0.2671,-0.7598)),(21,-0.8713,-0.8697,(15,3.902,-0.2944,0.4093)),(30,-0.1349,(10,-1.5782,0.1023,-0.8673),(11,0,0.9555,-0.044))]
-TREES += [(17,4.0943,(21,-0.8713,-0.8275,0.2032),-0.8454),(21,0.1227,(30,0.955,-0.566,0.5867),(15,3.8332,-0.2218,0.6684)),(17,4.0943,(30,-0.1349,-0.6873,0.2048),-0.8303)]
-TREES += [(12,0.8866,(23,0.4055,-0.9181,-0.1124),(22,0,1.4378,0.0369)),(29,4.2647,(6,4.7587,-0.842,0.1318),(3,9.0725,1.523,-0.0089)),(20,1.1606,(21,0.1227,-0.2449,0.3969),-0.9536)]
-TREES += [(21,-0.8713,-0.821,(20,1.1606,0.1574,-0.9235)),(7,-0.1158,(17,1.0986,0.3431,-0.8692),(11,0,1.1039,-0.0588)),(31,6.4352,(19,0.1456,-0.873,-0.1329),(6,6.5613,-0.188,0.4873))]
-TREES += [(29,4.2647,(21,1.0599,-0.8267,0.1239),(1,9.1184,1.387,-0.0151)),(4,12.4102,(1,11.1231,(25,0,-0.7864,1.7973),(31,8.252,-0.0571,4.4368)),(15,2.955,1.5341,12.6569)),(4,11.5764,(25,0,(31,8.0093,-0.8932,-0.2407),(31,6.5799,-0.5131,2.9216)),(3,10.4539,-0.3969,(27,0,5.8392,1.2681)))]
-TREES += [(5,11.0518,(6,6.5613,(1,10.5995,-0.8272,0.6786),(19,0.0192,2.9727,-0.4599)),(32,3.226,(12,0.5517,-0.5116,0.0788),(12,0.9385,1.5272,4.0274))),(5,11.0518,(6,6.1894,(21,0.1227,-0.9663,-0.1949),(28,6.3214,2.0993,-0.3325)),(32,3.226,(8,0.8168,0.0798,-0.5009),(24,-0.0904,0.9742,2.8925))),(4,11.5764,(25,0,(31,8.0093,-0.8547,-0.1433),(12,0.8866,-0.5103,2.2016)),(31,6.4352,-0.2287,(29,6.1328,1.1102,2.6982)))]
-TREES += [(3,10.4539,(6,6.5613,(21,0.1227,-0.925,-0.1701),1.289),(21,-0.0088,(1,11.6322,-0.604,0.7994),(24,-0.0904,0.4631,2.1136))),(3,10.4539,(6,6.5613,(21,0.1227,-0.9145,-0.1569),1.1397),(21,-0.8713,-0.7588,(12,0.8866,0.259,1.7869))),(6,5.7024,(12,1.5302,(17,2.7081,-0.5161,-0.974),(21,0.1227,-0.6371,1.2394)),(21,-0.8713,-0.836,(7,-0.1158,-0.5321,1.2679)))]
-TREES += [(6,5.7024,(12,1.5302,(17,2.7081,-0.4941,-0.9677),(21,0.1227,-0.6168,1.0767)),(21,0.0061,(5,11.447,-0.4382,1.0304),(11,-0.0494,-0.6079,1.3725))),(28,5.4439,(17,2.7081,(21,1.0329,-0.8302,1.429),(24,-0.2622,-0.2227,-0.9161)),(31,8.0093,(4,12.4102,-0.5544,0.7209),(21,-0.8713,-0.7225,1.1905))),(31,7.5455,(2,10.5726,(21,1.0329,-0.9575,-0.4028),(2,10.7636,1.1295,-0.2535)),(6,6.5613,(21,0.1227,-0.6519,0.6569),(21,-0.8713,-0.5939,1.4184)))]
-TREES += [(28,5.4439,(17,2.7081,(21,1.0329,-0.8012,1.2691),(24,-0.2622,-0.1867,-0.899)),(21,0.0061,(5,11.447,-0.4626,0.7641),(20,1.1606,0.9949,-0.7901))),(31,7.5455,(6,6.1894,(21,1.0329,-0.9437,-0.4466),(19,0.1456,-0.6155,0.9031)),(17,4.0943,(21,-0.8713,-0.7505,0.8011),-0.7961)),(31,8.0093,(11,1.9454,(2,10.5726,-0.8009,-0.1933),0.8428),(6,6.5613,(21,0.1227,-0.6863,0.5496),(21,-0.8713,-0.5451,1.1081)))]
-TREES += [(28,5.4439,(17,2.7081,(21,1.0329,-0.7621,1.1628),(12,1.5302,-0.9294,-0.3283)),(33,11.4995,(30,1.5146,-0.0772,0.9309),(12,0.9385,-0.3267,2.3001))),(31,7.5455,(6,6.1894,(21,1.0329,-0.9251,-0.394),(19,0.1456,-0.5906,0.7968)),(17,4.0943,(21,-0.8713,-0.717,0.6197),-0.7677)),(31,7.5455,(6,6.1894,(21,1.0329,-0.9168,-0.3742),(28,6.3214,0.8623,-0.4569)),(20,1.1606,(21,0.1227,-0.0084,0.8094),-0.879))]
-TREES += [(6,6.5613,(31,9.5848,(14,2.8214,-0.7349,-0.1238),(14,3.2068,0.8058,-0.3767)),(31,6.4352,-0.7083,(30,0.955,0.2725,1.2547))),(17,4.0943,(30,-0.1349,(19,0.0192,0.251,-0.874),(9,0.1507,1.3025,0.1305)),-0.8921),(21,-0.0088,(6,6.5613,(8,1.1931,-0.9167,-0.0702),(15,3.8332,-0.7312,0.5071)),(17,4.0943,(30,-0.1349,-0.751,0.5561),-0.7837))]
-TREES += [(17,4.0943,(30,-0.1349,(19,0.0192,0.262,-0.8515),(11,0,1.1924,0.0989)),-0.8713),(21,-0.0088,(6,6.5613,(14,1.6487,-0.0629,-0.9107),(14,2.4596,-0.7406,0.4378)),(14,2.8214,(1,11.6322,-0.4511,0.5655),(11,0.4072,1.3593,0.2226))),(29,4.2647,(6,5.1117,-0.8784,0.3083),(21,-0.8713,-0.8066,(3,9.0725,1.5064,0.1294)))]
-TREES += [(17,4.0943,(30,-0.1349,(19,0.0192,0.2376,-0.8377),(14,2.8214,-0.0746,0.6496)),-0.8492),(21,-0.125,(6,6.5613,-0.8824,(5,10.5734,0.9258,-0.2445)),(17,4.0943,(30,-0.1349,-0.7421,0.3804),-0.7547)),(29,4.2647,(6,5.1117,-0.8572,0.285),(20,1.1606,(7,-0.1158,-0.5505,0.3275),-0.8887))]
-TREES += [(15,3.8332,(28,5.9931,(24,0.1766,-0.9583,0.0124),(14,2.2618,0.4906,-0.4607)),(21,0.1227,(30,0.955,-0.4128,0.6252),(11,0.4072,1.3704,0.1392))),(17,4.0943,(21,-0.8713,-0.7857,(15,3.8332,-0.2071,0.4053)),-0.8119),(29,4.2647,(6,5.1117,-0.8351,0.2633),(3,9.0725,(30,-0.1349,-0.4797,1.9091),(3,9.901,-0.8293,0.119)))]
-TREES += [(21,-0.0088,(6,6.1894,-0.8505,(5,10.5734,0.8196,-0.3674)),(20,1.1606,(30,-0.1349,-0.7001,0.336),-0.8323)),(6,6.5613,(21,-0.125,-0.8433,(30,0.2992,0.5664,-0.3918)),(31,6.4352,-0.7105,(30,0.955,0.0666,0.9686))),(17,4.0943,(21,-0.8713,-0.7525,(15,3.8332,-0.1978,0.3425)),-0.7801)]
-TREES += [(29,4.2647,(6,5.1117,-0.8127,0.2528),(2,9.1706,(30,-0.1349,-0.4894,1.8091),(3,9.901,-0.8105,0.0896))),(21,-0.8713,-0.7676,(20,1.1606,(28,4.1054,-0.7209,0.1925),-0.8233)),(7,-0.1158,(17,1.0986,(12,1.3086,-0.3814,0.8607),-0.8356),(11,0,(12,0.9385,-0.2232,1.4814),(5,11.447,-0.3151,0.2688)))]
-TREES += [(12,0.8866,(23,0.4055,-0.8975,(28,6.1298,-0.5852,0.3009)),(22,0,(4,8.6845,-0.3127,1.2148),(17,3.091,-0.3178,0.4159))),(17,4.0943,(14,2.8679,(20,0.0118,-0.3475,0.1907),(17,3.4657,0.069,1.0723)),-0.7425),(19,0.2125,(19,0.1494,(10,2.2294,-0.314,0.5509),(29,4.2647,-0.5861,0.5788)),(21,1.0329,-0.9428,(24,-0.0904,-0.2792,0.7571)))]
-TREES += [(21,-0.8713,-0.7354,(20,1.1606,(19,0.1494,-0.0919,0.4003),-0.7788)),(12,0.8866,(23,0.4055,-0.8782,(23,0.4947,0.44,-0.3957)),(22,0,(4,8.6845,-0.2939,1.1571),(22,0.4615,-0.6605,0.1686))),(29,4.2647,(6,5.1117,-0.7637,0.1964),(4,9.1851,(21,-0.0088,-0.4472,1.6268),(28,5.4439,-0.8132,0.0558)))]
-TREES += [(7,-0.1158,(17,1.0986,(12,1.3086,-0.3421,0.7377),-0.805),(11,0,(31,5.4332,-0.4113,1.1676),(9,1.5285,-0.3076,0.2217))),(14,2.8679,(6,5.8633,(8,-0.0563,0.1577,-0.8223),(17,3.091,-0.3067,0.427)),(14,3.2068,(19,0.1494,-0.0335,1.1031),(19,0.1564,0.2114,-0.8536))),(21,-0.8713,-0.7099,(20,1.1606,(19,0.1494,-0.0871,0.3633),-0.7487))]
-TREES += [(21,-0.0088,(29,6.524,(10,-1.5782,0.5853,-0.6502),(22,0.5,-0.5325,0.6168)),(4,9.1851,(3,8.2719,-0.5272,1.2233),(8,1.9354,-0.1823,0.5458))),(31,4.3882,-0.7022,(19,0.2125,(19,0.1759,0.0041,0.6847),(21,1.0329,-0.8849,0.4709))),(7,-0.1158,(17,1.0986,(17,0.6931,-0.3373,0.6381),-0.7881),(11,0,(31,5.4332,-0.3741,1.0236),(9,1.5285,-0.2841,0.2035)))]
-TREES += [(29,4.2647,(6,5.1117,-0.7374,0.1249),(3,9.0725,(23,0.2822,-0.406,1.2233),(3,9.901,-0.7626,0.061))),(14,2.8679,(29,4.6194,-0.7427,(3,8.7421,1.0387,-0.1435)),(30,-0.1349,-0.5769,(8,0.3293,0.7908,0.0367))),(6,6.5613,(28,6.3214,(21,-0.125,-0.7473,0.1628),(12,1.5302,-1.0806,-0.0713)),(31,6.4352,-0.6522,(15,4.5963,0.5823,-0.2925)))]
-
-def tree_score(node, x):
-    while isinstance(node, tuple):
-        node = node[2] if x[node[0]] <= node[1] else node[3]
-    return node
-
-def score_game(g, ms):
-    x = features(g, ms)
-    s = C + sum(a * v for a, v in zip(A, x)) + 2 * F0
-    s += 0.1 * sum(tree_score(t, x) for t in TREES)
-    return s
-
-def ranked(games):
-    slopes = []
+def platform_drift(games):
+    """Median last-7/first-7 daily-visits ratio of established games."""
+    ratios = []
     for g in games:
-        if g["visits"] >= 25000:
-            pts = [(i, math.log(v + 1)) for i, v in enumerate(g["daily_visits"]) if v > 0]
-            slopes.append(reg(pts)[1])
-    ms = st.median(slopes) if slopes else 0.0
-    if ms < -0.017:
+        d = g.get("daily_visits") or []
+        if g.get("visits", 0) >= 25000 and len(d) >= 14:
+            ratios.append(sum(d[7:]) / max(sum(d[:7]), 1))
+    if not ratios:  # tiny example snapshot: fall back to all games
+        for g in games:
+            d = g.get("daily_visits") or []
+            if len(d) >= 4:
+                half = len(d) // 2
+                ratios.append(sum(d[half:]) / max(sum(d[:half]), 1))
+    return statistics.median(ratios) if ratios else 1.0
+
+
+def score_game(g, drift):
+    d = [float(v) for v in (g.get("daily_visits") or [])]
+    if not d:
+        return -1e18
+    visits = float(g.get("visits", 0))
+    age = float(g.get("days_since_release", 99))
+    # Spike-robust current level: blend of median and mean of last 3 days.
+    last3 = d[-3:]
+    level = 0.5 * statistics.median(last3) + 0.5 * (sum(last3) / len(last3))
+    if age <= 2:
+        level = max(level, d[-1] * 0.9)
+    level = max(level, 1.0)
+    # Trend over the full window plus recent-week momentum.
+    slope = 0.85 * log_slope(d) + 0.15 * log_slope(d[-7:])
+    # Staying power: favorites share and session length (log-scaled).
+    fav_share = g.get("favorites", 0) / max(visits, 1.0)
+    quality = 0.4 * math.log(max(fav_share, 0.002) / 0.05) \
+        + 0.7 * math.log(max(float(g.get("avg_session_min", 1)), 1.0) / 12.0)
+    # One-day spike penalty: a peak far above the typical day fades fast.
+    nonzero = [v for v in d if v > 0]
+    spike = max(d) / max(statistics.median(nonzero), 1.0) if nonzero else 9.0
+    spike_pen = 1.4 * max(0.0, math.log(spike / 2.2))
+    # Effective daily log-growth: trend persisted with decay, stretched by
+    # quality, lifted or dragged by the platform regime.
+    growth = max(-0.06, min(0.25, slope)) * 0.8 * (1.0 + 0.3 * quality) \
+        + 0.6 * (drift - 1.0)
+    growth = max(-0.08, min(0.30, growth))
+    total = visits
+    cur = level
+    for t in range(30):
+        cur *= math.exp(growth * (0.96 ** t))
+        total += cur
+    new_pen = 0.6 if age <= 4 else 0.0
+    return math.log(max(total, 1.0)) + quality - spike_pen - new_pen \
+        + 0.15 * math.log(max(age, 1.0) / 20.0)
+
+
+def rank(snapshot):
+    games = snapshot.get("games") or []
+    drift = platform_drift(games)
+    # A strongly falling platform: nothing breaks out, empty list wins.
+    if len(games) >= 50 and drift < 0.90:
         return []
-    k = 3 if ms < -0.0015 else 10 if ms > 0.012 else 4
-    elig = [g for g in games if g["visits"] < 25000]
-    elig.sort(key=lambda g: (-score_game(g, ms), g["id"]))
-    return [g["id"] for g in elig[:k]]
+    eligible = [g for g in games if g.get("visits", 0) < 25000 and g.get("id")]
+    eligible.sort(key=lambda g: (-score_game(g, drift), str(g["id"])))
+    if len(games) < 50:
+        keep = 10  # the brief's tiny example: name the eligible riser
+    elif drift < 0.985:
+        keep = 4   # quiet week: 2-4 breakouts
+    elif drift < 1.10:
+        keep = 7   # normal week: 4-8 breakouts
+    else:
+        keep = 10  # viral week: 11-18 breakouts
+    return [str(g["id"]) for g in eligible[:keep]]
+
 
 def main():
-    inp = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out, exist_ok=True)
-    for name in sorted(os.listdir(inp)):
-        if name.endswith(".in"):
-            with open(os.path.join(inp, name), encoding="utf-8-sig") as f:
-                snap = json.load(f)
-            ans = {"ranked": ranked(snap["games"])}
-            with open(os.path.join(out, name[:-3] + ".out"), "w") as f:
-                f.write(json.dumps(ans))
+    if len(sys.argv) >= 3:  # local testing: main.py <input> <output>
+        pairs = [(sys.argv[1], sys.argv[2])]
+    else:
+        os.makedirs("/output", exist_ok=True)
+        pairs = []
+        if os.path.isdir("/input"):
+            for name in sorted(os.listdir("/input")):
+                if name.endswith(".in"):
+                    pairs.append(("/input/" + name,
+                                  "/output/" + name[:-3] + ".out"))
+    for src, dst in pairs:
+        try:
+            with open(src, "r", encoding="utf-8-sig") as fh:
+                ranked = rank(json.load(fh))
+        except Exception:
+            ranked = []
+        with open(dst, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ranked": ranked}) + "\n")
+
 
 if __name__ == "__main__":
     main()
