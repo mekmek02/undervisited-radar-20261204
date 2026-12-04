@@ -2,16 +2,13 @@
 
 [![make.fun](https://img.shields.io/badge/make.fun-u--janzen--madsen--2--undervisited--radar--rank--the--next--3384a9d4-blue)](https://make.fun/competitions/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-Offline Python (stdlib only) entry for the make.fun bounty
-`u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4`.
+Offline Python forecaster for the make.fun Undervisited Radar bounty.
+It reads one snapshot from `/input/<id>.in`, ranks at most 10 eligible
+games (under 25,000 visits) most likely to pass 100,000 visits within
+30 days, and writes `{"ranked": [...]}` to `/output/<id>.out`.
 
-`main.py` reads each `/input/<id>.in` snapshot and writes
-`/output/<id>.out` as `{"ranked": [...]}`: at most 10 game ids under
-25,000 visits, likeliest first to pass 100,000 visits within 30 days.
-A dead week (platform drifting strongly down) gets an empty list.
-
-Model: log-linear trend of daily visits with recent momentum, projected
-30 days with decaying growth from a spike-robust recent level; quality
-from favorites share and session length; one-day spike penalty; list
-length and growth strength follow the platform regime read from
-established games' median drift.
+Model: log-linear trend of daily visits plus recent momentum, shrunk
+and decayed over the 30-day horizon; staying power from favorite share
+and session length; penalties for one-day spikes. Platform drift from
+established games gates weak weeks to an empty list and sizes the
+shortlist. Deterministic, standard library only, no network.
