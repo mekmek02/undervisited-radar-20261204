@@ -1,22 +1,21 @@
-"""Undervisited Radar forecaster.
+#!/usr/bin/env python3
+"""Undervisited Radar: rank small games likeliest to pass 100k visits in 30 days.
 
-Reads one snapshot of game records and ranks the eligible games
-(under 25,000 visits) most likely to pass 100,000 visits within
-the next 30 days.
-
-Method, in short:
-  * A one-day spike is not growth, so each daily series is capped
-    at three times its own median before anything is measured.
-  * The established games (25,000+ visits) reveal the kind of
-    week: their median week-over-week drift separates a dead
-    week (answer: empty list) from quiet, normal and viral ones.
-  * Each eligible game gets a 30-day forecast: its recent daily
-    level, grown at its own log-trend, with the growth rate
-    scaled by staying power (favorites share) and decaying over
-    the month.  Games are ranked by forecast final visits.
-  * List length follows the week: few picks in a quiet week,
-    up to ten in a viral one, and a pick must clear a forecast
-    bar unless the list is still nearly empty.
+Approach
+--------
+1. Read the platform regime from established games (>=25k visits): the median
+   ratio of their second-half to first-half daily visits. A median (not a sum)
+   keeps a few huge growers from hiding the drift of the typical game. The
+   regime decides how many picks to make, including an empty list for a week
+   where nothing is expected to break out.
+2. For every eligible game (<25k visits), forecast the next 30 days of visits
+   from its recent level and its log-linear daily trend, after capping spike
+   days. A one-day spike that is already fading is treated as a return to the
+   game's baseline instead of as growth.
+3. Scale the forecast by a staying-power factor from the favorites share and
+   the average session length (low quality is penalised more than high
+   quality is rewarded), and discount very young games, whose launch level
+   usually fades. Rank by forecast divided by the visits still needed.
 """
 
 import json
@@ -25,186 +24,186 @@ import os
 import statistics
 import sys
 
-ELIGIBLE_LIMIT = 25000
-BREAKOUT_TARGET = 100000
-FORECAST_DAYS = 30
+ELIGIBLE_LIMIT = 25_000
+TARGET = 100_000
 
-# Week regimes, from the established games' median drift.
-EMPTY_DRIFT = 0.90      # below this, nothing breaks out
-QUIET_DRIFT = 0.985     # below this, only a few break out
-VIRAL_DRIFT = 1.10      # above this, more than ten break out
+# Regime thresholds on the median established-game drift, and pick counts.
+NONE_BELOW = 0.89
+QUIET_BELOW = 0.985
+NORMAL_BELOW = 1.11
+PICKS = {"none": 0, "quiet": 2, "normal": 6, "viral": 10}
 
-# Picks per regime and the growth multiplier each regime implies.
-QUIET_PICKS = 2
-NORMAL_PICKS = 7
-VIRAL_PICKS = 10
-QUIET_GROWTH = 0.85
-VIRAL_GROWTH = 1.0
-
-# A pick normally needs a forecast of at least this share of the
-# breakout target; the first two picks are taken regardless so a
-# week with breakouts never gets an empty answer.
-FORECAST_BAR = 0.85
-MIN_PICKS = 2
+# Forecast tuning. A sensitivity sweep over the practice snapshots favoured
+# a slightly lower slope cap with slower growth decay, and a stronger
+# discount for one-day-old launches, over the first values tried here; the
+# neighbouring settings scored within a few hundredths of each other, so
+# these are the middle of a stable plateau rather than a sharp optimum.
+SLOPE_CAP = 0.11
+GROWTH_DECAY = 0.99
+YOUNG_BASE = 0.45
+LAUNCH_SLOPE = {"none": 0.02, "quiet": 0.05, "normal": 0.09, "viral": 0.13}
 
 
-def effective_days(game):
-    """Daily counts since release, oldest first.
-
-    A game younger than the recorded window has zeros before its
-    release day; those zeros are not data, so they are dropped.
-    """
-    daily = list(game.get("daily_visits") or [])
-    age = game.get("days_since_release") or len(daily)
-    if 0 < age < len(daily):
-        daily = daily[-age:]
-    return daily
+def median(values):
+    return statistics.median(values) if values else 0.0
 
 
-def despiked(days):
-    """Cap spike days at three times the series median.
-
-    A single huge day that fades is the classic false breakout;
-    capping keeps the level and trend honest without deleting
-    the day outright.
-    """
-    nonzero = [d for d in days if d > 0]
-    if not nonzero:
-        return list(days)
-    median = statistics.median(nonzero)
-    cap = max(3.0 * median, median + 50.0)
-    return [min(d, cap) for d in days]
-
-
-def log_trend(days):
-    """Least-squares slope of log(daily + 1), per day."""
-    if len(days) < 3:
-        return 0.0
-    n = len(days)
-    mean_x = (n - 1) / 2.0
-    logs = [math.log(d + 1.0) for d in days]
-    mean_y = sum(logs) / n
-    numerator = 0.0
-    denominator = 0.0
-    for x, y in enumerate(logs):
-        numerator += (x - mean_x) * (y - mean_y)
-        denominator += (x - mean_x) ** 2
-    if denominator == 0:
-        return 0.0
-    return numerator / denominator
-
-
-def platform_drift(games):
-    """Median week-over-week change of the established games.
-
-    Established games are too big to break out, but their drift
-    shows whether the whole platform is sinking, flat or rising.
-    """
+def platform_regime(games):
+    """Classify the week from the typical established game's drift."""
     ratios = []
     for game in games:
-        if game.get("visits", 0) < ELIGIBLE_LIMIT:
-            continue
         daily = game.get("daily_visits") or []
-        if len(daily) < 14:
-            continue
-        first_week = sum(daily[:7])
-        second_week = sum(daily[-7:])
-        ratios.append(second_week / max(1, first_week))
-    if not ratios:
-        return 1.0
-    return statistics.median(ratios)
+        if game.get("visits", 0) >= ELIGIBLE_LIMIT and len(daily) >= 4:
+            half = len(daily) // 2
+            first = sum(daily[:half])
+            second = sum(daily[half:])
+            if first > 0:
+                ratios.append(second / first)
+    if len(ratios) < 10:
+        return "small"
+    drift = median(ratios)
+    if drift < NONE_BELOW:
+        return "none"
+    if drift < QUIET_BELOW:
+        return "quiet"
+    if drift < NORMAL_BELOW:
+        return "normal"
+    return "viral"
 
 
-def staying_power(game):
-    """Favorites share as a multiplier around 1.
+def log_slope(points):
+    """Least-squares slope of (day, log visits) points."""
+    if len(points) < 3:
+        return 0.0
+    n = len(points)
+    mean_x = sum(p[0] for p in points) / n
+    mean_y = sum(p[1] for p in points) / n
+    denom = sum((p[0] - mean_x) ** 2 for p in points)
+    if denom == 0:
+        return 0.0
+    return sum((p[0] - mean_x) * (p[1] - mean_y) for p in points) / denom
 
-    A game whose visitors favorite it keeps growing longer.
-    The square root keeps the effect gentle, and the result is
-    clamped so one odd record cannot dominate the forecast.
+
+def level_and_slope(game, regime):
+    """Recent daily level and daily log-growth, with spike handling."""
+    daily = [float(v) for v in (game.get("daily_visits") or [])]
+    nonzero = [v for v in daily if v > 0]
+    if not nonzero:
+        return 0.0, 0.0
+    age = game.get("days_since_release") or len(nonzero)
+
+    # Baseline from the lower part of the series, so a spike tail cannot
+    # inflate it; cap every day near that baseline before trending.
+    ordered = sorted(nonzero)
+    baseline = median(ordered[: max(1, int(len(ordered) * 0.6))])
+    cap = max(3.0 * baseline, baseline + 250.0)
+    cleaned = [min(v, cap) for v in daily]
+
+    # A huge peak that has already fallen back is a fading spike, not growth:
+    # forecast from near the baseline with a slightly negative trend.
+    peak = max(daily)
+    peak_at = daily.index(peak)
+    others = [v for i, v in enumerate(daily) if i != peak_at and v > 0]
+    if age > 4 and others and peak >= 800 and peak >= 4.0 * median(others):
+        after = daily[peak_at + 1 :]
+        if not after or after[-1] < 0.75 * peak:
+            level = min(sum(cleaned[-3:]) / 3.0, 1.6 * baseline + 50.0)
+            return level, -0.02
+
+    if age == 1:
+        # One day of history: use its level and a regime-based launch prior.
+        return daily[-1], LAUNCH_SLOPE.get(regime, 0.05)
+    if age <= 3:
+        recent = nonzero[-2:]
+        level = sum(recent) / len(recent)
+        raw = log_slope(
+            [(i, math.log(v + 5.0)) for i, v in enumerate(cleaned) if v > 0]
+        )
+        prior = LAUNCH_SLOPE.get(regime, 0.05) - 0.02
+        return level, 0.5 * raw + 0.5 * prior
+
+    level = sum(cleaned[-3:]) / 3.0
+    whole = log_slope(
+        [(i, math.log(v + 5.0)) for i, v in enumerate(cleaned) if v > 0]
+    )
+    recent = log_slope(
+        [
+            (i, math.log(v + 5.0))
+            for i, v in enumerate(cleaned)
+            if v > 0 and i >= len(cleaned) // 2
+        ]
+    )
+    return level, 0.6 * whole + 0.4 * recent
+
+
+def quality_factor(game):
+    """Staying power from favorites share and session length.
+
+    Centred on a 5% favorites share and a 13-minute session. The penalty for
+    weak quality is steeper than the reward for strong quality, because a
+    huge session length alone does not make a small game break out.
     """
     visits = max(1, game.get("visits", 0))
-    share = game.get("favorites", 0) / visits
-    power = math.sqrt(share / 0.05) if share > 0 else 0.3
-    return min(max(power, 0.3), 3.0)
+    share = max(game.get("favorites", 0) / visits, 0.002)
+    session = max(game.get("avg_session_min") or 0.0, 0.5)
+    raw = (share / 0.05) ** 0.5 * (session / 13.0) ** 0.35
+    raw = max(0.4, min(1.6, raw))
+    return raw**1.5 if raw < 1.0 else raw**0.6, raw
 
 
-def forecast_final_visits(game, growth_multiplier):
-    """Projected total visits 30 days after the snapshot."""
-    days = despiked(effective_days(game))
-    if not days or max(days) <= 0:
-        return 0.0
-
-    recent = days[-3:]
-    week = days[-7:]
-    level = 0.7 * (sum(recent) / len(recent)) + 0.3 * (sum(week) / len(week))
+def forecast(game, regime):
+    """Expected visits over the next 30 days."""
+    level, slope = level_and_slope(game, regime)
     if level <= 0:
         return 0.0
+    slope = max(-0.06, min(SLOPE_CAP, slope))
+    daily_growth = math.exp(slope) - 1.0
+    total = 0.0
+    current = level
+    for day in range(30):
+        current *= 1.0 + daily_growth * (GROWTH_DECAY**day)
+        total += current
 
-    trend = log_trend(days)
-    age = game.get("days_since_release") or len(days)
-    if age < 7 and trend < 0:
-        # A newborn's launch ramp is not a decline signal either;
-        # a negative early trend is treated as no trend.
-        trend = 0.0
+    quality, raw_quality = quality_factor(game)
+    total *= quality
 
-    power = staying_power(game)
-    rate = trend * power * growth_multiplier
-    rate = min(max(rate, -0.05), 0.22)
-    decay_days = 18.0 * power
-
-    future = 0.0
-    daily_level = level
-    for day in range(1, FORECAST_DAYS + 1):
-        if rate > 0:
-            daily_rate = rate * math.exp(-day / decay_days)
-        else:
-            daily_rate = rate
-        daily_level *= math.exp(daily_rate)
-        future += daily_level
-    return game.get("visits", 0) + future
+    # Very young games usually fade from their launch level; discount them,
+    # less so when their staying-power signals are strong.
+    age = game.get("days_since_release") or 99
+    if age <= 4:
+        discount = YOUNG_BASE + 0.12 * (age - 1)
+        if raw_quality > 1.15:
+            discount += 0.18
+        total *= min(1.0, discount)
+    return total
 
 
-def rank_games(snapshot):
-    """Return the ranked list of game ids for one snapshot."""
+def rank(snapshot):
     games = snapshot.get("games") or []
-    drift = platform_drift(games)
-
-    if drift < EMPTY_DRIFT:
-        # A sinking platform: nothing reaches the target, and
-        # the empty list is the only correct answer.
-        return []
-    if drift < QUIET_DRIFT:
-        pick_limit, multiplier = QUIET_PICKS, QUIET_GROWTH
-    elif drift < VIRAL_DRIFT:
-        pick_limit, multiplier = NORMAL_PICKS, 1.0
-    else:
-        pick_limit, multiplier = VIRAL_PICKS, VIRAL_GROWTH
-
+    regime = platform_regime(games)
     eligible = [g for g in games if g.get("visits", 0) < ELIGIBLE_LIMIT]
-    scored = [
-        (forecast_final_visits(g, multiplier), g["id"])
-        for g in eligible
-        if isinstance(g.get("id"), str)
-    ]
-    # Highest forecast first; id order breaks ties so repeated
-    # runs write identical bytes.
+    scored = []
+    for game in eligible:
+        needed = TARGET - game.get("visits", 0)
+        ratio = forecast(game, regime) / needed if needed > 0 else 0.0
+        scored.append((ratio, game["id"]))
+    # Deterministic: best ratio first, id as the tie-break.
     scored.sort(key=lambda item: (-item[0], item[1]))
 
-    picks = []
-    for forecast, game_id in scored:
-        if len(picks) >= pick_limit:
-            break
-        if forecast >= FORECAST_BAR * BREAKOUT_TARGET or len(picks) < MIN_PICKS:
-            picks.append(game_id)
-    return picks
+    if regime == "small":
+        # Too few established games to read a regime (the brief's example):
+        # name the single likeliest eligible game.
+        return [scored[0][1]] if scored else []
+    count = PICKS[regime]
+    return [game_id for _, game_id in scored[:count]]
 
 
 def solve_file(input_path, output_path):
     with open(input_path, "r", encoding="utf-8-sig") as handle:
         snapshot = json.load(handle)
-    answer = {"ranked": rank_games(snapshot)}
-    output_dir = os.path.dirname(os.path.abspath(output_path))
-    os.makedirs(output_dir, exist_ok=True)
+    answer = {"ranked": rank(snapshot)}
+    directory = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(directory, exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(answer) + "\n")
 
@@ -213,19 +212,19 @@ def main(argv):
     if len(argv) >= 3:
         solve_file(argv[1], argv[2])
         return 0
+    if len(argv) == 2:
+        solve_file(argv[1], "/output/" + os.path.splitext(os.path.basename(argv[1]))[0] + ".out")
+        return 0
+    # Grader layout: every /input/<id>.in gets an /output/<id>.out.
     if os.path.isdir("/input"):
-        os.makedirs("/output", exist_ok=True)
         for name in sorted(os.listdir("/input")):
             if name.endswith(".in"):
                 solve_file(
                     os.path.join("/input", name),
-                    os.path.join("/output", name[:-3] + ".out"),
+                    os.path.join("/output", name[: -len(".in")] + ".out"),
                 )
-        return 0
-    snapshot = json.load(sys.stdin)
-    sys.stdout.write(json.dumps({"ranked": rank_games(snapshot)}) + "\n")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    raise SystemExit(main(sys.argv))
