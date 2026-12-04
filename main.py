@@ -8,6 +8,9 @@ import json, math, os, statistics as st
 # quiet weeks get 3 picks, normal weeks 4, viral weeks 10.
 
 def despike(d, cap):
+    # Guard: a non-positive cap would zero every spike; treat it as no cap.
+    if cap <= 0:
+        return list(d)
     out = []
     for x in d:
         prev = [y for y in out if y > 0]
